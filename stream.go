@@ -31,6 +31,13 @@ const (
 
 	codeLost   = 1006
 	codeNoCode = int(websocket.StatusNoStatusRcvd)
+	// The stream itself left the connection for another address.
+	codeMoved = int(websocket.StatusNormalClosure)
+	// A direct endpoint closes with these: the grant is not good there, or it is the wrong endpoint.
+	codeBadGrant, codeWrongEndpoint = 4001, 4002
+
+	// Between two batches of restored subscriptions: the server takes 20 messages a second.
+	batchPause = 250 * time.Millisecond
 )
 
 // clocks are the times of a stream; only tests change them.
@@ -53,9 +60,9 @@ type StreamService struct{ core *core }
 //
 // Every call opens a connection of its own; one carries any number of accounts and subscriptions. ctx and the timeout
 // (the client's, unless [WithTimeout] says otherwise) bound this first connection only, not the life of the stream. A
-// first connection that fails is a [*StreamError] with code [StreamConnectFailed] (its Status is the HTTP status when
-// the server refused it) and nothing is retried behind it: call Connect again. Once open, the stream reconnects by
-// itself.
+// direct endpoint that does not open within half of that is left for the base URL. A first connection that fails there
+// too is a [*StreamError] with code [StreamConnectFailed] (its Status is the HTTP status when the server refused it) and
+// nothing is retried behind it: call Connect again. Once open, the stream reconnects by itself.
 //
 // Close the stream when you are done with it: one that is only dropped stays connected, until [Client.Close].
 func (s *StreamService) Connect(ctx context.Context, opts ...CallOption) (*Stream, error) {
@@ -71,11 +78,10 @@ func (s *StreamService) Connect(ctx context.Context, opts ...CallOption) (*Strea
 	}
 	until := after(timeout)
 	stream := &Stream{&streamData{
-		core: c, clocks: c.clocks, state: StreamStateOpen, latest: make(map[string]TickEvent),
+		core: c, clocks: c.clocks, state: StreamStateOpen, prices: make(map[string]*price),
 		queued: make(chan struct{}, 1), done: make(chan struct{}), keeping: true,
 	}}
-	stream.direct = c.direct != nil && c.direct.ready(ctx, "", until.lookup())
-	conn, err := stream.dial(ctx, until)
+	conn, err := stream.connect(ctx, until)
 	if err != nil {
 		return nil, err
 	}
@@ -131,7 +137,12 @@ func (l *lifetime) remove(s *Stream) {
 // Stream is a live stream ([StreamService.Connect]). It is safe for concurrent use.
 //
 // It keeps itself connected: a lost link is re-established with growing pauses (1 s to 30 s), kept sessions are
-// re-armed and every subscription is restored. Close it when you are done.
+// re-armed and every subscription is restored, those of an account as soon as its own re-arm has ended. Close it when
+// you are done.
+//
+// A direct endpoint (see [WithMesh]) may not serve an account you subscribe to later. The stream then moves at once to
+// one that serves them all: a [*StreamCloseEvent] with code 1000, a [*StreamReconnectEvent] and a [*StreamOpenEvent]. What
+// was sent in between is missed, as in any outage.
 //
 //	stream, err := client.Stream.Connect(ctx)
 //	if err != nil {
@@ -152,8 +163,8 @@ type Stream struct{ *streamData }
 type streamData struct {
 	core   *core
 	clocks clocks
-	// Streams from the direct endpoint. Decided once.
-	direct bool
+	// How many attempts to reconnect were made since something was last received. Only run uses it.
+	attempts int
 	// Counts what arrives, of any kind: a sign of life.
 	heard atomic.Uint64
 	// live ends when the stream is closed; hard ends the connection itself, a moment later at most.
@@ -165,17 +176,36 @@ type streamData struct {
 
 	mu    sync.Mutex
 	state StreamState
+	// The route of the current connection; nil at the base URL.
+	route *route
+	// The current connection does not serve every account subscribed: another one has to.
+	misplaced bool
+	// Counts the connections, from the loss of the last one.
+	connection uint64
 	// Closed at the next tick or change of state, for whoever waits for one; nil when nobody does.
 	changed chan struct{}
 	// In the order they were first made.
 	subscriptions []*channel
 	outbox        [][]byte
-	latest        map[string]TickEvent
-	consumers     []*consumer
+	// By symbol.
+	prices    map[string]*price
+	consumers []*consumer
 	// What was reported before anybody asked for it.
 	backlog []StreamEvent
 	keeping bool
 	over    bool
+}
+
+// price is what was seen of a symbol: the last tick of each account, and which of them is the newest.
+type price struct {
+	byAccount map[string]seen
+	newest    seen
+}
+
+// seen is a tick, with its number among those of the symbol and that of the connection it came on.
+type seen struct {
+	tick               TickEvent
+	number, connection uint64
 }
 
 // consumer is the queue of one Events call.
@@ -253,8 +283,9 @@ func frames(kind string, channels ...channel) ([][]byte, error) {
 //	}
 //
 // The loop ends when ctx ends, or after the last event once the stream is closed. It receives from the moment Events
-// is called, not from the start of the loop. The first call also gets what came before it, so that subscribing first
-// loses nothing (the latest 4096 events; call Events early if you subscribe to a lot).
+// is called, not from the start of the loop. The first call, unless its ctx has ended already, also gets what came
+// before it, so that subscribing first loses nothing (the latest 4096 events; call Events early if you subscribe to a
+// lot).
 //
 // Every call is a consumer of its own that gets every event. Nothing is ever dropped: a loop slower than the market
 // makes its queue grow in memory, without a limit. It never holds up the heartbeats, the other consumers or the
@@ -266,6 +297,10 @@ func frames(kind string, channels ...channel) ([][]byte, error) {
 // to one goroutine per account or symbol when the order matters. The events are shared between consumers: do not
 // change them.
 func (s *Stream) Events(ctx context.Context) iter.Seq[StreamEvent] {
+	if ctx.Err() != nil {
+		// What came before stays for a call that reads it.
+		return func(func(StreamEvent) bool) {}
+	}
 	c := &consumer{ready: make(chan struct{}, 1)}
 	s.mu.Lock()
 	c.events, s.backlog, s.keeping = s.backlog, nil, false
@@ -342,29 +377,40 @@ func (s *Stream) WaitUntilConnected(ctx context.Context, opts ...CallOption) err
 // Updated in real time from the stream, so this is a memory read with no network. You must have subscribed to the
 // symbol's ticks. With the symbol streamed on several accounts it is the latest of any of them.
 //
-// It is the last tick SEEN, however old: it stays after an outage and after you unsubscribe. Before you trade on it,
-// check [Stream.IsConnected], the tick's Timestamp and its Stale flag (true = a last-known quote, e.g. of a closed
-// market).
+// It is the last tick SEEN, however old: it stays through an outage, until you unsubscribe. Before you trade on it, check
+// [Stream.IsConnected], the tick's Timestamp and its Stale flag (true = a last-known quote, e.g. of a closed market).
 func (s *Stream) LatestTick(symbol string) (TickEvent, bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	tick, ok := s.latest[symbol]
-	return tick, ok
+	if known := s.prices[symbol]; known != nil {
+		return known.newest.tick, true
+	}
+	return TickEvent{}, false
 }
 
 // WaitForTick returns the latest tick for a symbol, waiting for the first one to arrive ([WithTimeout], 5 s by
 // default).
 //
-// With an AccountID the symbol is subscribed first (a no-op if already subscribed): handy for a one-shot "what's the
-// price now?" read. Fails with a [*StreamError] of code [StreamTimeout] if no tick arrives in time (e.g. a closed
-// market with no last-known price).
+// With an AccountID it is the latest tick of that account, and the symbol is subscribed first (a no-op if already
+// subscribed): handy for a one-shot "what's the price now?" read. Without one it is the latest of any account. Fails with
+// a [*StreamError] of code [StreamTimeout] if no tick arrives in time (e.g. a closed market with no last-known price).
 //
-// Once a tick of the symbol was seen it returns at once with [Stream.LatestTick], which can be old after an outage or
-// after you unsubscribed. The first tick can be a last-known quote too: check Timestamp and Stale before you trade on
-// it.
+// Once a tick was seen on the current connection it returns at once. A tick from before an outage does not count: it then
+// waits for a new one. The first tick can be a last-known quote: check Timestamp and Stale before you trade on it.
 func (s *Stream) WaitForTick(ctx context.Context, symbol string, params WaitForTickParams, opts ...CallOption) (TickEvent, error) {
-	if tick, ok := s.LatestTick(symbol); ok {
-		return tick, nil
+	var tick TickEvent
+	// s.mu is held.
+	arrived := func() bool {
+		known := s.prices[symbol]
+		if known == nil {
+			return false
+		}
+		last := known.newest
+		if params.AccountID != "" {
+			last = known.byAccount[params.AccountID]
+		}
+		tick = last.tick
+		return last.number > 0 && last.connection == s.connection
 	}
 	if params.AccountID != "" {
 		s.mu.Lock()
@@ -377,14 +423,13 @@ func (s *Stream) WaitForTick(ctx context.Context, symbol string, params WaitForT
 			}
 		}
 	}
-	var tick TickEvent
 	err := s.wait(ctx, opts, defaultWaitTick,
 		"No tick for '"+strings.ReplaceAll(symbol, "%", "%%")+"' within %s (no recent tick: the market may be closed).",
-		func() (ok bool) {
-			tick, ok = s.latest[symbol]
-			return ok
-		})
-	return tick, err
+		arrived)
+	if err != nil {
+		return TickEvent{}, err
+	}
+	return tick, nil
 }
 
 // wait blocks until ready says so; ready runs with s.mu held.
@@ -456,10 +501,13 @@ func (s *Stream) SubscribeTicks(accountID string, symbols ...string) error {
 	})
 }
 
-// UnsubscribeTicks stops the prices of these symbols.
+// UnsubscribeTicks stops the prices of these symbols, and forgets the last ones of this account.
 func (s *Stream) UnsubscribeTicks(accountID string, symbols ...string) error {
 	unwanted := channel{Kind: ticks, AccountID: accountID, Symbols: symbols}
 	return s.change("unsubscribe", unwanted, func() {
+		for _, symbol := range symbols {
+			s.dropPrice(symbol, accountID)
+		}
 		current := s.find(ticks, accountID)
 		if current == nil {
 			return
@@ -573,14 +621,66 @@ func (s *Stream) change(kind string, wanted channel, record func()) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	record()
-	if s.state == StreamStateOpen {
+	if s.state != StreamStateOpen {
+		return nil
+	}
+	if kind == "subscribe" && s.route != nil && !s.core.direct.serves(s.route, wanted.AccountID) {
+		// Sent on the next connection, with all the others.
+		s.misplaced = true
+	} else {
 		s.outbox = append(s.outbox, messages...)
-		select {
-		case s.queued <- struct{}{}:
-		default:
+	}
+	s.nudge()
+	return nil
+}
+
+// nudge has the connection look at what changed.
+func (s *Stream) nudge() {
+	select {
+	case s.queued <- struct{}{}:
+	default:
+	}
+}
+
+// accountIDs returns the accounts that are subscribed. s.mu is held.
+func (s *Stream) accountIDs() []string {
+	ids := make(map[string]bool)
+	for _, current := range s.subscriptions {
+		ids[current.AccountID] = true
+	}
+	return slices.Collect(maps.Keys(ids))
+}
+
+// ── Prices ──
+
+// setPrice keeps a tick. s.mu is held.
+func (s *Stream) setPrice(tick TickEvent) {
+	known := s.prices[tick.Symbol]
+	if known == nil {
+		known = &price{byAccount: make(map[string]seen)}
+		s.prices[tick.Symbol] = known
+	}
+	known.newest = seen{tick: tick, number: known.newest.number + 1, connection: s.connection}
+	known.byAccount[tick.AccountID] = known.newest
+}
+
+// dropPrice forgets the last tick of a symbol on an account. s.mu is held.
+func (s *Stream) dropPrice(symbol, accountID string) {
+	known := s.prices[symbol]
+	if known == nil {
+		return
+	}
+	delete(known.byAccount, accountID)
+	if len(known.byAccount) == 0 {
+		delete(s.prices, symbol)
+		return
+	}
+	known.newest = seen{}
+	for _, last := range known.byAccount {
+		if last.number > known.newest.number {
+			known.newest = last
 		}
 	}
-	return nil
 }
 
 // ── Reporting ──
@@ -599,6 +699,9 @@ func (s *Stream) setState(next StreamState) {
 	defer s.mu.Unlock()
 	if s.state != StreamStateClosed && s.state != next {
 		s.state = next
+		if next == StreamStateReconnecting {
+			s.connection++
+		}
 		s.tell()
 	}
 }
@@ -614,7 +717,7 @@ func (s *Stream) emit(event StreamEvent) {
 	}
 	if tick, ok := event.(*TickEvent); ok {
 		// First, so that a consumer that reads LatestTick sees this tick or a newer one.
-		s.latest[tick.Symbol] = *tick
+		s.setPrice(*tick)
 		s.tell()
 	}
 	if s.keeping {
@@ -649,25 +752,84 @@ func (s *Stream) finish() {
 
 // ── The connection ──
 
-// dial opens a connection, within the deadline.
-func (s *Stream) dial(ctx context.Context, until deadline) (*websocket.Conn, error) {
+// connect opens a connection, within the deadline: at the direct endpoint when that serves every account subscribed, and
+// at the base URL when it does not, or does not open.
+func (s *Stream) connect(ctx context.Context, until deadline) (*socket, error) {
+	s.mu.Lock()
+	accountIDs := s.accountIDs()
+	s.mu.Unlock()
+	route := s.core.direct.forStream(ctx, until.half(ctx), accountIDs...)
+	if route != nil {
+		// Half of the time: the base URL has to have some left.
+		conn, err := s.dial(ctx, deadline{at: until.half(ctx), timeout: until.timeout}, route)
+		if err == nil {
+			s.use(route)
+			return conn, nil
+		}
+		if !errors.Is(ctx.Err(), context.Canceled) {
+			s.core.direct.leave(route)
+		}
+		if ctx.Err() != nil {
+			return nil, err
+		}
+	}
+	s.use(nil)
+	return s.dial(ctx, until, nil)
+}
+
+// socket is an open connection.
+type socket struct {
+	*websocket.Conn
+	// raw is what it runs on. Closing that is the only way out of a closing handshake that began in the middle of a
+	// message whose rest never comes: the library waits for it without a limit.
+	raw io.Closer
+}
+
+// opener notes the connection that a handshake opens.
+type opener struct {
+	next http.RoundTripper
+	raw  io.Closer
+}
+
+func (o *opener) RoundTrip(request *http.Request) (*http.Response, error) {
+	next := o.next
+	if next == nil {
+		next = http.DefaultTransport
+	}
+	response, err := next.RoundTrip(request)
+	if err == nil && response.StatusCode == http.StatusSwitchingProtocols {
+		o.raw = response.Body
+	}
+	return response, err
+}
+
+// use notes the route of the next connection.
+func (s *Stream) use(route *route) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.route = route
+}
+
+// dial opens a connection at a direct endpoint, or at the base URL when route is nil.
+func (s *Stream) dial(ctx context.Context, until deadline, route *route) (*socket, error) {
 	address, header := s.core.streamURL, s.core.header
 	secrets := secretsOf(header)
-	if s.direct {
-		if route := s.core.direct.route(); route != nil {
-			// A direct stream sends nothing but its grant, in the address.
-			grant := route.grant.Expose()
-			address, header = route.wsBase+"/v1/stream?grant="+escape(grant), s.core.bare
-			secrets = []string{escape(grant), grant}
-		}
+	if route != nil {
+		// A direct stream sends nothing but its grant, in the address.
+		grant := route.grant.Expose()
+		address, header = route.wsBase+"/v1/stream?grant="+escape(grant), s.core.bare
+		secrets = []string{escape(grant), grant}
 	}
 	header = header.Clone()
 	// These are the handshake's own.
 	maps.DeleteFunc(header, func(name string, _ []string) bool { return strings.HasPrefix(name, "Sec-Websocket-") })
 	timed, cancel := context.WithDeadlineCause(ctx, until.at, errTimeout)
 	defer cancel()
+	client := *s.core.transport.client
+	opened := &opener{next: client.Transport}
+	client.Transport = opened
 	conn, response, err := websocket.Dial(timed, address, &websocket.DialOptions{
-		HTTPClient: s.core.transport.client,
+		HTTPClient: &client,
 		HTTPHeader: header,
 		Host:       header.Get("Host"),
 		OnPingReceived: func(context.Context, []byte) bool {
@@ -678,7 +840,7 @@ func (s *Stream) dial(ctx context.Context, until deadline) (*websocket.Conn, err
 	})
 	if err == nil {
 		conn.SetReadLimit(maxMessage)
-		return conn, nil
+		return &socket{conn, opened.raw}, nil
 	}
 	if ctx.Err() != nil {
 		return nil, stopped(ctx, false)
@@ -697,7 +859,7 @@ func (s *Stream) dial(ctx context.Context, until deadline) (*websocket.Conn, err
 }
 
 // run serves one connection after the other until the stream is closed.
-func (s *Stream) run(conn *websocket.Conn) {
+func (s *Stream) run(conn *socket) {
 	// A closed stream lets go of its connection soon, even when it is stuck.
 	limited := make(chan struct{})
 	defer close(limited)
@@ -710,54 +872,111 @@ func (s *Stream) run(conn *websocket.Conn) {
 		case <-limited:
 		}
 	})
-	for reconnected := false; ; reconnected = true {
-		closed := s.serve(conn, reconnected)
+	var back *recovery
+	defer func() { back.end() }()
+	for {
+		closed := s.serve(conn, back)
 		// First, so that nobody told of the close still reads open.
 		s.setState(StreamStateReconnecting)
-		s.emit(closed)
+		if closed == nil {
+			// Only to another address: nothing was lost, so nobody has to log in again.
+			s.emit(&StreamCloseEvent{Code: codeMoved})
+			if conn = s.redial(1); conn != nil {
+				if back == nil {
+					back = new(recovery)
+				}
+				continue
+			}
+		} else {
+			s.emit(closed)
+		}
+		back.end()
 		if conn = s.reconnect(); conn == nil {
 			return
 		}
+		// TickerAll may have restarted: an account has to be live again before its subscriptions are. The first
+		// connection has none to restore.
+		back = s.newRecovery()
 	}
 }
 
-// serve runs one connection until it ends, and returns how it ended. Nothing of it is left then.
-func (s *Stream) serve(conn *websocket.Conn, reconnected bool) *StreamCloseEvent {
+// recovery is the re-arm of the kept sessions after an outage. It goes on when the stream moves to another address.
+type recovery struct {
+	// The accounts whose login has not ended yet. The others have theirs in ended.
+	waiting map[string]bool
+	ended   <-chan string
+	stop    context.CancelFunc
+}
+
+func (s *Stream) newRecovery() *recovery {
+	ctx, stop := context.WithCancel(s.live)
+	// Nothing waits for these logins to end: they run the caller's OnRearm, which may close the stream.
+	waiting, ended := s.core.rearmAll(ctx)
+	return &recovery{waiting: waiting, ended: ended, stop: stop}
+}
+
+func (r *recovery) end() {
+	if r != nil && r.stop != nil {
+		r.stop()
+	}
+}
+
+// serve runs one connection until it ends, and returns how it ended; nil when the stream has to move to another address.
+// Nothing of it is left then. back tells what to restore; nil on the first connection.
+func (s *Stream) serve(conn *socket, back *recovery) *StreamCloseEvent {
 	s.mu.Lock()
 	if s.state != StreamStateClosed {
 		s.state = StreamStateOpen
 		s.tell()
 	}
-	if reconnected {
+	if back != nil {
 		// Whatever was asked for before is restored below.
 		s.outbox = nil
 	}
+	// Something may have been subscribed while the connection was being made.
+	s.misplaced = s.route != nil && !s.core.direct.serves(s.route, s.accountIDs()...)
+	misplaced, route := s.misplaced, s.route
 	s.mu.Unlock()
 
 	var work sync.WaitGroup
-	ended := make(chan *StreamCloseEvent, 1)
 	defer func() {
 		_ = conn.CloseNow()
 		work.Wait()
 	}()
-	work.Go(func() { ended <- s.read(conn) })
+	defer context.AfterFunc(s.hard, func() { _ = conn.raw.Close() })()
+	if misplaced {
+		return nil
+	}
+	before := s.heard.Load()
+	defer func() {
+		if s.heard.Load() != before {
+			s.attempts = 0
+		}
+	}()
+	ended := make(chan *StreamCloseEvent, 1)
+	work.Go(func() { ended <- s.read(conn, route) })
 
-	var rearmed chan struct{}
-	if reconnected {
-		// TickerAll may have restarted: the accounts have to be live again before the subscriptions are. Frames
-		// are read meanwhile. Nothing waits for it to end: it runs the caller's OnRearm, which may close the stream.
-		ctx, cancel := context.WithCancel(s.live)
-		defer cancel()
-		rearmed = make(chan struct{})
-		go func() {
-			defer close(rearmed)
-			s.core.rearmAll(ctx)
-		}()
+	// An account is subscribed again once its own login has ended, so that a slow one holds up no other.
+	var loggedIn <-chan string
+	var batch <-chan time.Time
+	var last time.Time
+	ready := make(map[string]bool)
+	restore := func(due func(accountID string) bool) {
+		last = time.Now()
+		s.resubscribe(conn, due)
+		if len(back.waiting) == 0 {
+			s.emit(new(StreamOpenEvent))
+		}
+	}
+	if back != nil {
+		loggedIn = back.ended
+		restore(func(accountID string) bool { return !back.waiting[accountID] })
 	}
 
 	beat := time.NewTicker(s.clocks.heartbeat)
 	defer beat.Stop()
-	silence := time.NewTimer(0)
+	// Not due before it is set.
+	silence := time.NewTimer(time.Hour)
 	defer silence.Stop()
 	silence.Stop()
 	var heard uint64
@@ -767,8 +986,17 @@ func (s *Stream) serve(conn *websocket.Conn, reconnected bool) *StreamCloseEvent
 			s.flush(conn)
 			return s.hangUp(conn, ended)
 		case closed := <-ended:
+			if route != nil && (closed.Code == codeBadGrant || closed.Code == codeWrongEndpoint) {
+				s.core.direct.leave(route)
+			}
 			return closed
 		case <-s.queued:
+			s.mu.Lock()
+			misplaced := s.misplaced
+			s.mu.Unlock()
+			if misplaced {
+				return nil
+			}
 			s.flush(conn)
 		case <-beat.C:
 			// Whatever arrives from now on shows that the connection lives, not only a pong.
@@ -784,20 +1012,29 @@ func (s *Stream) serve(conn *websocket.Conn, reconnected bool) *StreamCloseEvent
 			if s.heard.Load() == heard {
 				return &StreamCloseEvent{Code: codeLost}
 			}
-		case <-rearmed:
-			rearmed = nil
-			s.resubscribe(conn)
-			s.emit(new(StreamOpenEvent))
+		case accountID := <-loggedIn:
+			delete(back.waiting, accountID)
+			ready[accountID] = true
+			if batch == nil {
+				batch = time.After(time.Until(last.Add(batchPause)))
+			}
+		case <-batch:
+			batch = nil
+			restore(func(accountID string) bool { return ready[accountID] })
+			clear(ready)
 		}
 	}
 }
 
 // read handles what arrives until the connection ends.
-func (s *Stream) read(conn *websocket.Conn) *StreamCloseEvent {
-	for {
+func (s *Stream) read(conn *socket, route *route) *StreamCloseEvent {
+	for first := true; ; first = false {
 		_, frame, err := conn.Read(s.hard)
 		if err == nil {
 			s.heard.Add(1)
+			if first && route != nil {
+				s.core.direct.works(route)
+			}
 			s.receive(frame)
 			continue
 		}
@@ -825,7 +1062,7 @@ func merelyLost(err error) bool {
 }
 
 // hangUp is the closing handshake the caller asked for.
-func (s *Stream) hangUp(conn *websocket.Conn, ended <-chan *StreamCloseEvent) *StreamCloseEvent {
+func (s *Stream) hangUp(conn *socket, ended <-chan *StreamCloseEvent) *StreamCloseEvent {
 	s.setState(StreamStateClosed)
 	err := conn.Close(websocket.StatusNoStatusRcvd, "")
 	var closed websocket.CloseError
@@ -839,38 +1076,42 @@ func (s *Stream) hangUp(conn *websocket.Conn, ended <-chan *StreamCloseEvent) *S
 }
 
 // reconnect dials until it works, with growing pauses. It returns nil once the stream is closed.
-func (s *Stream) reconnect() *websocket.Conn {
-	for attempt := 1; ; attempt++ {
-		pause := s.clocks.backoff[min(attempt, len(s.clocks.backoff))-1]
+func (s *Stream) reconnect() *socket {
+	for {
+		s.attempts++
+		pause := s.clocks.backoff[min(s.attempts, len(s.clocks.backoff))-1]
 		if !sleep(s.live, pause+rand.N(min(pause, time.Second))) {
 			return nil
 		}
-		s.emit(&StreamReconnectEvent{Attempt: attempt})
-		until := after(s.core.timeout)
-		if s.direct {
-			// Best effort: without a new grant the current one is tried.
-			_ = s.core.direct.renew(s.live, until.lookup())
-		}
-		conn, err := s.dial(s.live, until)
-		if err == nil {
+		if conn := s.redial(s.attempts); conn != nil || s.live.Err() != nil {
 			return conn
 		}
-		if s.live.Err() != nil {
-			return nil
-		}
-		message := err.Error()
-		var failed *StreamError
-		if errors.As(err, &failed) {
-			message = failed.Message
-		}
-		s.report(message, err)
-		s.emit(&StreamCloseEvent{Code: codeLost})
-		s.report("Reconnect failed", err)
 	}
 }
 
+// redial tries once, and reports how it goes.
+func (s *Stream) redial(attempt int) *socket {
+	s.emit(&StreamReconnectEvent{Attempt: attempt})
+	conn, err := s.connect(s.live, after(s.core.timeout))
+	if err == nil {
+		return conn
+	}
+	if s.live.Err() != nil {
+		return nil
+	}
+	message := err.Error()
+	var failed *StreamError
+	if errors.As(err, &failed) {
+		message = failed.Message
+	}
+	s.report(message, err)
+	s.emit(&StreamCloseEvent{Code: codeLost})
+	s.report("Reconnect failed", err)
+	return nil
+}
+
 // flush writes what was asked for.
-func (s *Stream) flush(conn *websocket.Conn) {
+func (s *Stream) flush(conn *socket) {
 	s.mu.Lock()
 	frames := s.outbox
 	s.outbox = nil
@@ -883,7 +1124,7 @@ func (s *Stream) flush(conn *websocket.Conn) {
 }
 
 // write sends a frame. A failure is reported, and the reader ends the connection.
-func (s *Stream) write(conn *websocket.Conn, frame []byte) bool {
+func (s *Stream) write(conn *socket, frame []byte) bool {
 	ctx, cancel := context.WithTimeout(s.hard, s.clocks.heartbeatTimeout)
 	defer cancel()
 	err := conn.Write(ctx, websocket.MessageText, frame)
@@ -894,10 +1135,14 @@ func (s *Stream) write(conn *websocket.Conn, frame []byte) bool {
 	return err == nil
 }
 
-func (s *Stream) resubscribe(conn *websocket.Conn) {
+// resubscribe sends the subscriptions of the accounts that are due.
+func (s *Stream) resubscribe(conn *socket, due func(accountID string) bool) {
 	var most, events []channel
 	s.mu.Lock()
 	for _, current := range s.subscriptions {
+		if !due(current.AccountID) {
+			continue
+		}
 		one := *current
 		one.Symbols = slices.Clone(one.Symbols)
 		if one.Kind == positionEvents {
@@ -970,17 +1215,37 @@ func (s *Stream) receive(frame []byte) {
 		emitted(s, new(SystemEvent), fields["event"])
 	case "subscribed":
 		rejected, _ := fields["rejected"].([]any)
-		if len(rejected) == 0 {
-			return
+		var list []string
+		for _, row := range rejected {
+			if !s.elsewhere(row) {
+				list = append(list, textField(row, "code")+" ("+textField(row, "reason")+")")
+			}
 		}
-		list := make([]string, len(rejected))
-		for i, row := range rejected {
-			list[i] = textField(row, "code") + " (" + textField(row, "reason") + ")"
+		if len(list) > 0 {
+			s.report("Subscribe rejected: "+strings.Join(list, ", "), nil)
 		}
-		s.report("Subscribe rejected: "+strings.Join(list, ", "), nil)
 	case "error":
 		s.report(textField(value, "code")+": "+textField(value, "message"), nil)
 	}
+}
+
+// elsewhere tells whether a rejected subscription says that the direct endpoint does not hold its account. Another
+// connection serves that then. At the base URL it is an answer like any other.
+func (s *Stream) elsewhere(rejected any) bool {
+	fields, _ := rejected.(map[string]any)
+	code, accountID := textField(rejected, "code"), textField(fields["channel"], "accountId")
+	if code != "FORBIDDEN" && code != "NOT_HOT" || accountID == "" {
+		return false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.route == nil {
+		return false
+	}
+	s.core.direct.without(s.route, accountID)
+	s.misplaced = true
+	s.nudge()
+	return true
 }
 
 // emitted reads an event and reports it.

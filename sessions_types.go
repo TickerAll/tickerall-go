@@ -1,5 +1,7 @@
 package tickerall
 
+import "reflect"
+
 // BrokerName is the trading platform of a broker account.
 type BrokerName string
 
@@ -142,8 +144,11 @@ type TokenReconnectParams struct {
 type SessionStartResult struct {
 	// The account's id: every other call takes it.
 	AccountID string `json:"accountId"`
-	// Whether it is a demo account, as the broker verified it.
+	// Whether it is a demo account, as the broker verified it. It says something only when IsDemoKnown is true.
 	IsDemo bool `json:"isDemo"`
+	// Whether the answer said if it is a demo account. A start does; a reconnect does not, and then IsDemo is false
+	// without a meaning: read [AccountListing] or [AccountDetail] instead.
+	IsDemoKnown bool `json:"isDemoKnown"`
 	// Always connected.
 	Status SessionStatus `json:"status"`
 	// When the session expires (ISO-8601 UTC).
@@ -160,10 +165,40 @@ type SessionStartResult struct {
 	SessionTokenError *SessionTokenError `json:"sessionTokenError"`
 	// On a token connect: the platform of the account the token reached.
 	Broker *BrokerName `json:"broker"`
-	// On a token connect: the server of the account the token reached.
+	// On a token connect: the server of the account the token reached. On a reconnect: that of the account.
 	Server *string `json:"server"`
-	// On a token connect: the account number the token reached.
+	// On a token connect: the account number the token reached. On a reconnect: that of the account.
 	Account *string `json:"account"`
+}
+
+func (r *SessionStartResult) read(value any) bool {
+	fields, ok := value.(map[string]any)
+	if !ok {
+		return false
+	}
+	readFields(reflect.ValueOf(r).Elem(), fields)
+	_, r.IsDemoKnown = fields["isDemo"].(bool)
+	return true
+}
+
+// reconnected reads the answer of a reconnect. It has a list with the one account, and carries an address and a grant,
+// which are left behind here. One that names no account is not readable.
+type reconnected struct{ SessionStartResult }
+
+func (r *reconnected) read(value any) bool {
+	fields, _ := value.(map[string]any)
+	if _, named := fields["accountId"]; named {
+		return r.SessionStartResult.read(value)
+	}
+	accounts, _ := fields["accounts"].([]any)
+	if len(accounts) == 0 || textField(accounts[0], "accountRef") == "" {
+		return false
+	}
+	account := accounts[0].(map[string]any)
+	return r.SessionStartResult.read(map[string]any{
+		"accountId": account["accountRef"], "status": string(SessionStatusConnected), "expiresAt": fields["expiresAt"],
+		"server": account["server"], "account": account["account"], "passwordUpdate": account["passwordUpdate"],
+	})
 }
 
 // TokenRevocation is the answer to [SessionsService.RevokeToken].

@@ -79,7 +79,7 @@ func ExampleSessionsService_KeepAlive() {
 	// From now on a call that finds the account cold connects it again by itself.
 	fmt.Println(session.AccountID)
 
-	client.Sessions.StopKeepAlive(session.AccountID) // forget the credentials
+	client.Sessions.StopKeepAlive(session.AccountID) // no more of that
 	// Output: acc_1
 }
 
@@ -107,7 +107,7 @@ func ExampleOrdersService_Place() {
 		log.Fatal(err)
 	}
 	fmt.Println(order.Ticket, order.Status)
-	// Output: 4072808150 filled
+	// Output: 4072808150 open
 }
 
 // A pending order is not price-sensitive, so it can wait for a TickerAll that is momentarily unreachable.
@@ -228,9 +228,13 @@ func ExampleAPIError() {
 	})
 	var apiErr *tickerall.APIError
 	switch {
-	case errors.Is(err, tickerall.ErrServiceUnavailable), errors.Is(err, tickerall.ErrTradeUnconfirmed):
+	case errors.As(err, &apiErr) && apiErr.Outcome == tickerall.TradeOutcomeNotSent:
+		// Nothing reached the broker: the same request can be made again.
+	case errors.Is(err, tickerall.ErrServiceUnavailable),
+		apiErr != nil && (apiErr.OutcomeUnknown() || apiErr.Status >= 500),
+		errors.Is(err, context.Canceled), errors.Is(err, context.DeadlineExceeded), errors.Is(err, tickerall.ErrClosed):
 		// It may have run all the same: look for it, and do not order again.
-	case errors.Is(err, tickerall.ErrBroker) && errors.As(err, &apiErr):
+	case errors.Is(err, tickerall.ErrBroker):
 		fmt.Println("the broker says no:", apiErr.Code)
 	case err != nil:
 		log.Fatal(err)
@@ -306,7 +310,7 @@ func demo() *httptest.Server {
 			_, _ = io.WriteString(w, `{"error":"BROKER_REJECTED","message":"Invalid volume"}`)
 			return
 		}
-		_, _ = io.WriteString(w, `{"ticket":4072808150,"status":"filled"}`)
+		_, _ = io.WriteString(w, `{"ticket":4072808150,"status":"open"}`)
 	})
 	mux.HandleFunc("GET /v1/stream", func(w http.ResponseWriter, r *http.Request) {
 		conn, err := websocket.Accept(w, r, nil)

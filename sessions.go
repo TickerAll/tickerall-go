@@ -13,6 +13,8 @@ type SessionsService struct{ core *core }
 // The password may be left out only for an account that has a remembered password (opt-in remembered
 // credentials); the request then carries no password at all. Pass [TokenSessionStartParams] to connect with a
 // session token instead (see IssueToken).
+//
+// For an account that is kept alive, the password or token accepted here becomes the one it is re-armed with.
 func (s *SessionsService) Start(ctx context.Context, params SessionStart, opts ...IdempotentOption) (*SessionStartResult, error) {
 	return s.start(ctx, params, false, opts)
 }
@@ -22,22 +24,24 @@ func (s *SessionsService) Start(ctx context.Context, params SessionStart, opts .
 // restart.
 //
 // Pair with an always-hot account for a connection that stays up with no manual reconnect. StopKeepAlive ends the
-// re-arms, End also drops the credentials. Started without a password (a remembered one), a re-arm sends none either.
-// To re-arm with another login, call KeepAlive again: Start does not change the kept one.
+// re-arms; End, [AccountsService.Remove] and [AccountsService.Disconnect] also drop the credentials. Started without a
+// password (a remembered one), a re-arm sends none either. It is re-armed with the login that worked last: a password or
+// token that Start, Reconnect or [AccountsService.Reconnect] connected it with replaces the one before.
 func (s *SessionsService) KeepAlive(ctx context.Context, params SessionStart, opts ...IdempotentOption) (*SessionStartResult, error) {
 	return s.start(ctx, params, true, opts)
 }
 
 // Reconnect reconnects the account a session token belongs to, with the token alone: no account id, no password. Same as
-// [AccountsService.Reconnect] with SessionToken, same result.
+// [AccountsService.Reconnect] with SessionToken, same result: it does not say whether the account is a demo account
+// (SessionStartResult.IsDemoKnown is false).
 func (s *SessionsService) Reconnect(ctx context.Context, params TokenReconnectParams, opts ...IdempotentOption) (*SessionStartResult, error) {
 	req := post("/v1/sessions/reconnect").json(params)
-	started, err := idempotent[SessionStartResult](ctx, s.core, req, opts)
+	started, err := idempotent[reconnected](ctx, s.core, req, opts)
 	if err != nil {
 		return nil, err
 	}
-	s.core.direct.connectAccepted(started.AccountID, Secret{}, params.SessionToken)
-	return started, nil
+	s.core.accepted(started.AccountID, Secret{}, params.SessionToken)
+	return &started.SessionStartResult, nil
 }
 
 // RevokeToken revokes the account's session token: it stops working at once, and a new connect by API key then needs the
@@ -68,7 +72,7 @@ func (s *SessionsService) RevokeToken(ctx context.Context, target RevokeTarget, 
 // StopKeepAlive stops auto-re-arming an account. The session stays up.
 //
 // It does not take the login out of memory: direct routing (on by default, see [WithMesh]) holds it, and sends it to
-// renew its grant, until End or [Client.Close].
+// renew its short-lived token, until End, [AccountsService.Remove], [AccountsService.Disconnect] or [Client.Close].
 func (s *SessionsService) StopKeepAlive(accountID string) {
 	s.core.forgetKept(accountID)
 }
@@ -99,7 +103,7 @@ func (s *SessionsService) PendingRearm(ctx context.Context, opts ...CallOption) 
 }
 
 // RearmPending re-arms every pending account we hold kept credentials for (the ones we actually can recover). Returns the
-// ids of the accounts it re-armed, best effort: one that could not be re-armed is in the list too.
+// ids of the accounts it re-armed. One whose login failed is not among them: PendingRearm still lists it.
 func (s *SessionsService) RearmPending(ctx context.Context, opts ...CallOption) ([]string, error) {
 	pending, err := s.PendingRearm(ctx, opts...)
 	if err != nil {
@@ -111,10 +115,12 @@ func (s *SessionsService) RearmPending(ctx context.Context, opts ...CallOption) 
 		if !kept[account.ID] {
 			continue
 		}
-		if err := s.Rearm(ctx, account.ID); ctx.Err() != nil || errors.Is(err, ErrClosed) {
+		err := s.Rearm(ctx, account.ID)
+		if err == nil {
+			rearmed = append(rearmed, account.ID)
+		} else if ctx.Err() != nil || errors.Is(err, ErrClosed) {
 			return rearmed, err
 		}
-		rearmed = append(rearmed, account.ID)
 	}
 	return rearmed, nil
 }
@@ -126,8 +132,7 @@ func (s *SessionsService) End(ctx context.Context, accountID string, opts ...Cal
 	if req.err != nil {
 		return req.err
 	}
-	s.core.forgetKept(accountID)
-	s.core.direct.forget(accountID)
+	s.core.forgetLogin(accountID)
 	_, err := s.core.plain(ctx, req, opts)
 	return err
 }
@@ -147,9 +152,16 @@ func (s *SessionsService) start(
 		return nil, err
 	}
 	login := params.retained(started)
-	s.core.direct.retain(started.AccountID, login)
+	// Kept: the account did not take this password, so it replaces no login held for it.
+	stands := started.PasswordUpdate != nil && *started.PasswordUpdate == PasswordUpdateKept &&
+		s.core.holdsLogin(started.AccountID)
+	if !stands {
+		s.core.direct.retain(started.AccountID, login)
+	}
 	if keep {
 		s.core.keep(started.AccountID, login)
+	} else if !stands {
+		s.core.acceptedKept(started.AccountID, login.Password, login.SessionToken)
 	}
 	return started, nil
 }

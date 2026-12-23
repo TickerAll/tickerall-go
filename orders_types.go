@@ -182,7 +182,9 @@ type ModifyPendingParams struct {
 
 // PlaceOrderResult is a placed order.
 type PlaceOrderResult struct {
-	// The position ticket, or the order ticket of a pending order.
+	// The position ticket, or the order ticket of a pending order. 0 = accepted, but the broker has not named the ticket
+	// yet, as can happen to a pending order on a WEB account: do not place it again, look for it with
+	// [OrdersService.ListPending].
 	Ticket Ticket `json:"ticket"`
 	// The symbol.
 	Symbol string `json:"symbol"`

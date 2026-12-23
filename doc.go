@@ -1,7 +1,7 @@
 // Package tickerall is the official Go client for the TickerAll REST + WebSocket API: place trades, stream live
 // market data and manage MetaTrader 4 and 5 broker sessions, without a terminal in the path.
 //
-// Make a [Client] with [New] and share it. Its fields group the calls: [Client.Sessions] connects a broker account,
+// Make a [Client] with [New] and share it (a zero or nil Client, service or [Stream] is not usable). Its fields group the calls: [Client.Sessions] connects a broker account,
 // [Client.Orders] and [Client.Positions] trade on it, [Client.Stream] streams it.
 //
 //	client, err := tickerall.New(os.Getenv("TICKERALL_API_KEY"))
@@ -32,8 +32,8 @@
 // [*ArgumentError], and the live stream a [*StreamError]. When the context of a call ends, errors.Is(err, ctx.Err())
 // is true.
 //
-// After a timeout, a lost connection, a 5xx without an error of the API in it, or a cancelled context, a trade may have
-// been executed all the same. Do not send it again: look for it in the positions, the pending orders and the history,
+// After a timeout, a lost connection, a 5xx without an error of the API in it, a success that cannot be read, or a
+// cancelled context, a trade may have been executed all the same. Do not send it again: look for it in the positions, the pending orders and the history,
 // and if it is not there, look again later. Only an [APIError.Outcome] of not_sent allows the same request again.
 //
 // # Trades are sent once

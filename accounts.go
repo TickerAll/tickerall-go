@@ -47,8 +47,16 @@ func (s *AccountsService) SymbolSpecs(ctx context.Context, accountID string, opt
 // This disconnects its live connection and drops it from your account list and billing; it does NOT touch the
 // broker account itself or any open positions. To undo it, connect the same account again with
 // [SessionsService.Start]. Idempotent: removing an already-removed account succeeds.
+//
+// Once the API has said yes, the credentials held for the account are dropped, as [SessionsService.End] does: it is no
+// longer kept alive. After an error they are still held.
 func (s *AccountsService) Remove(ctx context.Context, accountID string, opts ...CallOption) (*AccountRemoval, error) {
-	return call[AccountRemoval](ctx, s.core, del("/v1/accounts/{}", accountID).forAccount(accountID), opts)
+	a, err := s.core.plain(ctx, del("/v1/accounts/{}", accountID).forAccount(accountID), opts)
+	if err != nil {
+		return nil, err
+	}
+	s.core.forgetLogin(accountID)
+	return result[AccountRemoval](a)
 }
 
 // Disconnect disconnects (cools) a broker account's LIVE session WITHOUT removing it.
@@ -57,8 +65,16 @@ func (s *AccountsService) Remove(ctx context.Context, accountID string, opts ...
 // tears the live broker connection down, so it re-warms on the next Reconnect. The broker account and any
 // open positions are untouched. Use it to stop a session, free a hot slot, or force a clean re-warm.
 // Idempotent: a no-op if the account is already cold.
+//
+// Once the API has said yes, the credentials held for the account are dropped, as [SessionsService.End] does: it is no
+// longer kept alive, or it would be connected again. After an error they are still held.
 func (s *AccountsService) Disconnect(ctx context.Context, accountID string, opts ...IdempotentOption) (*AccountDisconnect, error) {
-	return idempotent[AccountDisconnect](ctx, s.core, post("/v1/accounts/{}/disconnect", accountID).forAccount(accountID), opts)
+	a, err := s.core.keyed(ctx, post("/v1/accounts/{}/disconnect", accountID).forAccount(accountID), opts)
+	if err != nil {
+		return nil, err
+	}
+	s.core.forgetLogin(accountID)
+	return result[AccountDisconnect](a)
 }
 
 // Migrate switches which terminal type the account's connection uses (MOBILE or WEB) on a live account.
@@ -101,19 +117,23 @@ func (s *AccountsService) MigrateKey(ctx context.Context, accountID string, owne
 // Pro and Enterprise): the remembered one is then used, and a refusal fails with [APIError.CredentialRejected].
 // Otherwise TickerAll does not store broker passwords. The transport defaults to the account's persisted
 // terminal type and web-terminal URL; set them only to change it (or to supply the URL on a broker's first
-// web connect). Returns the same shape as [SessionsService.Start].
+// web connect).
+//
+// It returns the type [SessionsService.Start] does, but does not say whether the account is a demo account
+// (SessionStartResult.IsDemoKnown is false). For an account that is kept alive, the password or token accepted here becomes
+// the one it is re-armed with.
 //
 // Session tokens: set SessionToken instead of Password to reconnect with the account's token. A token is
 // issued only by [SessionsService.Start] with the full login and IssueToken; a password reconnect here
 // issues none (and lifts a revoke's block).
 func (s *AccountsService) Reconnect(ctx context.Context, accountID string, params ReconnectParams, opts ...IdempotentOption) (*SessionStartResult, error) {
 	req := post("/v1/accounts/{}/reconnect", accountID).json(params)
-	started, err := idempotent[SessionStartResult](ctx, s.core, req.forAccount(accountID), opts)
+	started, err := idempotent[reconnected](ctx, s.core, req.forAccount(accountID), opts)
 	if err != nil {
 		return nil, err
 	}
-	s.core.direct.connectAccepted(accountID, params.Password, params.SessionToken)
-	return started, nil
+	s.core.accepted(accountID, params.Password, params.SessionToken)
+	return &started.SessionStartResult, nil
 }
 
 // RememberPassword chooses remembered credentials for ONE account, overriding the account-wide setting.

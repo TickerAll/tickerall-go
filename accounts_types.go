@@ -1,6 +1,7 @@
 package tickerall
 
 import (
+	"bytes"
 	"encoding/json"
 	"reflect"
 )
@@ -58,6 +59,8 @@ const (
 	MigrationStatusNoop MigrationStatus = "noop"
 	// The account switched.
 	MigrationStatusMigrated MigrationStatus = "migrated"
+	// The account has no live connection: the choice is stored, and its next connect uses it.
+	MigrationStatusPersistedCold MigrationStatus = "persisted-cold"
 )
 
 // AccountLiveStatus tells whether an account's live figures were read.
@@ -137,6 +140,9 @@ type AccountMigration struct {
 	TerminalType TerminalType `json:"terminalType"`
 	// noop = the account was already on the requested terminal type.
 	Status MigrationStatus `json:"status"`
+	// true = the broker closed the old connection during the switch. The new one was up already: nothing to do. nil
+	// when it did not.
+	OldSessionDropped *bool `json:"oldSessionDropped"`
 }
 
 // AccountKeyMigration is the result of [AccountsService.MigrateKey].
@@ -187,6 +193,12 @@ type AccountListing struct {
 	// trades answer 409 BROKER_ACCOUNT_NOT_HOT: re-warm with [AccountsService.Reconnect]. THIS is the field
 	// to gate on.
 	Hot bool `json:"hot"`
+	// true = the broker login is read-only (an investor password): reads work, a trade answers 409 BROKER_READ_ONLY.
+	// nil = not known, as while the account is not connected.
+	ReadOnly *bool `json:"readOnly"`
+	// The margin model. nil = not known: the account is not connected or has only just connected, or it is an MT4
+	// account.
+	MarginMode *MarginMode `json:"marginMode"`
 	// Derived always-hot lifecycle: off, active or needs-rearm.
 	AlwaysHotState AlwaysHotState `json:"alwaysHotState"`
 	// This account's own remembered-credentials choice; inherit follows the account-wide setting. Set it with
@@ -325,6 +337,10 @@ type AccountDetailOnline struct {
 	AccountNumber string `json:"accountNumber"`
 	// Whether it is a demo account.
 	IsDemo bool `json:"isDemo"`
+	// true = the broker login is read-only, see AccountListing.ReadOnly; nil = not known.
+	ReadOnly *bool `json:"readOnly"`
+	// The margin model; nil = not known, see AccountListing.MarginMode.
+	MarginMode *MarginMode `json:"marginMode"`
 	// The broker's account display name, cached per account; nil until seen. Also in Account.Name. Set a
 	// custom alias to override it in your UI.
 	Name *string `json:"name"`
@@ -363,6 +379,10 @@ type AccountDetailOffline struct {
 	AccountNumber string `json:"accountNumber"`
 	// Whether it is a demo account.
 	IsDemo bool `json:"isDemo"`
+	// true = the broker login is read-only, see AccountListing.ReadOnly; nil = not known.
+	ReadOnly *bool `json:"readOnly"`
+	// The margin model; nil = not known, see AccountListing.MarginMode.
+	MarginMode *MarginMode `json:"marginMode"`
 	// The broker's account display name, cached per account; nil until seen.
 	Name *string `json:"name"`
 	// Your own custom alias for this account ([AccountsService.SetAlias]); nil when unset.
@@ -424,6 +444,12 @@ type SymbolSpec struct {
 	Point *float64 `json:"point"`
 	// Smallest price increment: mirror of Point, named for risk math.
 	TickSize *float64 `json:"tickSize"`
+	// The least distance, in points, between the market price and a stop-loss, a take-profit or a pending order.
+	// 0 = no limit; nil = not known.
+	StopLevel *float64 `json:"stopLevel"`
+	// The distance from the market price, in points, inside which the broker refuses to change or cancel an order.
+	// 0 = no limit; nil = not known.
+	FreezeLevel *float64 `json:"freezeLevel"`
 	// Units of base currency per 1.00 lot.
 	ContractSize *float64 `json:"contractSize"`
 	// Profit-currency value of a one-point move on a 1.00-lot position (= contract size × point). Compute
@@ -500,8 +526,11 @@ func (d AccountDetail) MarshalJSON() ([]byte, error) {
 	return json.Marshal(d.Offline)
 }
 
-// UnmarshalJSON reads what [AccountDetail.MarshalJSON] wrote.
+// UnmarshalJSON reads what [AccountDetail.MarshalJSON] wrote. A null leaves d as it is, as encoding/json has it.
 func (d *AccountDetail) UnmarshalJSON(data []byte) error {
+	if string(bytes.TrimSpace(data)) == "null" {
+		return nil
+	}
 	*d = AccountDetail{}
 	return unmarshal(data, d)
 }

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"net/http"
 	"runtime"
+	"strings"
 	"sync"
 	"time"
 	"weak"
@@ -108,6 +109,16 @@ func (c *core) scope(ctx context.Context) (scoped context.Context, release func(
 		}
 		cancel(nil)
 	}
+}
+
+// isClosed tells at once whether the client is closed. A context of scope hears of it a moment later.
+func (c *core) isClosed() bool {
+	for l := c.life; l != nil; l = l.parent {
+		if l.ctx.Err() != nil {
+			return true
+		}
+	}
+	return false
 }
 
 // call runs a request and reads its result.
@@ -261,7 +272,8 @@ func (c *core) attempt(ctx context.Context, req *request, until deadline) (*answ
 }
 
 // attemptDirect serves a request from the account's direct endpoint. It returns nothing at all when the base URL
-// has to: nothing discovered in half the time there is, discovery refused, or the account is not eligible.
+// has to: there is no route, its endpoint is gone, or the account is not there. What went wrong there is then settled:
+// the request did not run, or it is a read.
 //
 // A 401 (expired or rotated grant) is refused before the handler runs, so one retry with the same idempotency key
 // keeps a trade exactly-once.
@@ -269,30 +281,86 @@ func (c *core) attemptDirect(ctx context.Context, req *request, until deadline) 
 	if c.direct == nil || req.direct == "" {
 		return nil, nil
 	}
-	lookup := until.lookup()
-	if !c.direct.ready(ctx, req.direct, lookup) {
-		return nil, nil
-	}
-	// What this left is for a second lookup.
-	left := time.Until(lookup)
-	route := c.direct.routeFor(req.direct)
-	if route == nil {
+	route := c.direct.forCall(ctx, req.direct, until.half(ctx))
+	if route == nil || ctx.Err() != nil || until.passed() {
 		return nil, nil
 	}
 	a, f := c.exchangeDirect(ctx, route, req, until)
-	if f != nil || a.status != http.StatusUnauthorized || a.cut {
+	if f == nil && a.status == http.StatusUnauthorized && !a.cut() &&
+		c.direct.discover(ctx, until.half(ctx)) == routeFound {
+		if renewed := c.direct.serving(req.direct); renewed != nil {
+			route = renewed
+			a, f = c.exchangeDirect(ctx, route, req, until)
+		}
+	}
+	switch learned(ctx, req, a, f) {
+	case endpointWorks:
+		c.direct.works(route)
+		return a, f
+	case accountElsewhere:
+		c.direct.without(route, req.direct)
+	case endpointGone:
+		c.direct.leave(route)
+	case endpointSuspect:
+		c.direct.leave(route)
+		return a, f
+	case nothing:
 		return a, f
 	}
-	switch c.direct.discover(ctx, time.Now().Add(left)) {
-	case routeFailed:
-		return a, nil
-	case routeLate:
-		return nil, nil
+	if ctx.Err() != nil || until.passed() {
+		return a, f
 	}
-	if route = c.direct.route(); route == nil {
-		return nil, nil
+	return nil, nil
+}
+
+// lesson is what an exchange with a direct endpoint says about it.
+type lesson uint8
+
+const (
+	nothing lesson = iota
+	// It answered, whatever the answer.
+	endpointWorks
+	// It does not hold the account, and refused the request before anything ran.
+	accountElsewhere
+	// It is gone: the request did not run, or it is a read.
+	endpointGone
+	// The same, but the request may have run, or took all of its time.
+	endpointSuspect
+)
+
+func learned(ctx context.Context, req *request, a *answer, f *failure) lesson {
+	read := req.method == http.MethodGet
+	if f != nil {
+		failed, _ := f.err.(*APIError)
+		switch {
+		case ctx.Err() != nil && !errors.Is(ctx.Err(), context.DeadlineExceeded):
+			// The caller changed their mind.
+			return nothing
+		case f.unreached:
+			return endpointGone
+		case read && failed != nil && failed.Code == CodeNetworkError:
+			return endpointGone
+		}
+		return endpointSuspect
 	}
-	return c.exchangeDirect(ctx, route, req, until)
+	if a.cut() || a.foreign {
+		return endpointSuspect
+	}
+	switch a.status {
+	case http.StatusUnauthorized, http.StatusMisdirectedRequest:
+		return endpointGone
+	case http.StatusConflict, http.StatusNotFound:
+		said := a.err()
+		if a.status == http.StatusConflict && said.Code == codeNotHot ||
+			a.status == http.StatusNotFound && said.Code == "NOT_FOUND" &&
+				(said.Message == "Broker account not found" || strings.HasPrefix(said.Message, "No such route")) {
+			return accountElsewhere
+		}
+	}
+	if a.broken || a.theirs() {
+		return endpointGone
+	}
+	return endpointWorks
 }
 
 // exchangeDirect sends a request to a direct endpoint, with nothing but the grant.
@@ -346,11 +414,16 @@ func (c *core) told(accountID string) {
 	c.config.onRearm(accountID)
 }
 
-// rearmAll re-arms every kept account that is not held, best effort: one failure does not stop the others.
-func (c *core) rearmAll(ctx context.Context) {
-	var all sync.WaitGroup
-	for accountID := range c.keptIDs(false) {
-		all.Go(func() { _ = c.rearm(ctx, accountID, after(c.timeout)) })
+// rearmAll re-arms every kept account that is not held, best effort: one failure does not stop the others. It returns
+// these accounts at once, and each one again when its login has ended, well or badly.
+func (c *core) rearmAll(ctx context.Context) (accountIDs map[string]bool, ended <-chan string) {
+	accountIDs = c.keptIDs(false)
+	done := make(chan string, len(accountIDs))
+	for accountID := range accountIDs {
+		go func() {
+			defer func() { done <- accountID }()
+			_ = c.rearm(ctx, accountID, after(c.timeout))
+		}()
 	}
-	all.Wait()
+	return accountIDs, done
 }

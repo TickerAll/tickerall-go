@@ -44,7 +44,7 @@ type idempotentOption func(*callConfig)
 
 func (o idempotentOption) applyIdempotent(c *callConfig) { o(c) }
 
-// WithBaseURL sets the API's base URL. Default "https://api.tickerall.com".
+// WithBaseURL sets the API's base URL, without a query or a fragment. Default "https://api.tickerall.com".
 func WithBaseURL(baseURL string) Option {
 	return clientOption(func(c *config) { c.baseURL = baseURL })
 }
@@ -93,13 +93,14 @@ func WithOnRearm(callback func(accountID string)) Option {
 //
 // On: after you connect an account with [SessionsService.Start] the client discovers the endpoint that serves
 // that account and routes its per-account data + trade calls AND its tick stream straight there, authenticated by
-// a short-lived grant, so the hot path no longer goes through the base URL (lower latency). A one-time discover
-// and a grant refresh are the only calls that use the base URL; everything account-scoped then routes directly.
+// a short-lived token, so the hot path no longer goes through the base URL (lower latency). The discovery and its
+// renewals are the only calls that use the base URL; everything account-scoped then routes directly.
 //
 // Fully transparent and safe: Start still returns the same [SessionStartResult] (including the broker-verified
-// IsDemo), and if the backend does not support direct routing, discovery fails, or an account isn't eligible, the
-// client silently falls back to the base URL. The login of a connected account is held in RAM only (never persisted)
-// so that the grant can be renewed, until [SessionsService.End] or [Client.Close].
+// IsDemo), and if the backend does not support direct routing, discovery fails, an account isn't eligible, or the
+// endpoint stops answering, the client silently falls back to the base URL. A trade whose answer was lost there is not
+// sent again. The login of a connected account is held in RAM only (never persisted) so that the token can be renewed,
+// until [SessionsService.End], [AccountsService.Remove], [AccountsService.Disconnect] or [Client.Close].
 func WithMesh(enabled bool) Option {
 	return clientOption(func(c *config) { c.mesh = enabled })
 }

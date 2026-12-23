@@ -86,6 +86,11 @@ func (c *core) queued(ctx context.Context, req *request, timeout, limit time.Dur
 	}
 	var unanswered error
 	for try := 0; ; try++ {
+		if c.isClosed() {
+			// Closing ended the call before this one, which made it our turn: nothing is sent any more.
+			<-ctx.Done()
+			return nil, stopped(ctx, unanswered != nil)
+		}
 		a, f := c.request(ctx, req, timeout)
 		if f == nil {
 			return a, nil

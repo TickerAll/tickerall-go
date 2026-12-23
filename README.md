@@ -82,7 +82,7 @@ client, err := tickerall.New(
 
 Make one `Client` and share it: it is safe for concurrent use, and it holds the connections, the replay queue and the kept sessions. Separate clients are independent, which is useful for multi-tenant code. A client that you no longer need is closed with `client.Close()`; it ends the calls that are still running, its streams and its connections.
 
-**Direct routing** is on by default: after you connect an account, its calls and its stream go straight to the endpoint that serves it, for lower latency. It falls back to the base URL by itself whenever that is not possible; `tickerall.WithMesh(false)` turns it off.
+**Direct routing** is on by default: after you connect an account, its calls and its stream go straight to the endpoint that serves it, for lower latency. It falls back to the base URL by itself whenever that is not possible, also when the endpoint stops answering; `tickerall.WithMesh(false)` turns it off.
 
 ### Your own `http.Client`
 
@@ -137,6 +137,8 @@ if err := client.Sessions.End(ctx, session.AccountID); err != nil {
 ```
 
 Credentials are sent on each `Sessions.Start`. You may leave the password out only for an account that has a remembered password; the remembered one is then used, and if the broker refuses it the call fails with 401 `BROKER_AUTH_FAILED` and `CredentialRejected()` is `true`. `Accounts.Reconnect` works the same way.
+
+The answer to `Accounts.Reconnect` and `Sessions.Reconnect` does not say whether it is a demo account. `IsDemoKnown` is then `false`, and `IsDemo` means nothing: read it from `Accounts.Get`.
 
 A password you do send is always checked, also when the account is already connected: the one it is connected with returns at once; a different one is tested with the broker first.
 
@@ -228,7 +230,8 @@ if account.Online != nil {
 }
 
 // Remove an account from your roster: disconnects it and drops it from your list and billing;
-// the broker account and open positions are untouched. Reversible: connect the same login again.
+// the broker account and open positions are untouched. The SDK forgets its login, a kept one too.
+// Reversible: connect the same login again.
 if _, err := client.Accounts.Remove(ctx, accountID); err != nil {
 	return err
 }
@@ -250,7 +253,7 @@ for _, account := range accounts {
 }
 ```
 
-`LastHotAt` is when the account last became connected. `ServerTimeOffsetSeconds` is the broker's server offset from UTC in seconds on MT4 and MT5 accounts; `nil` until it is known, `0` for a UTC server.
+`ReadOnly` (the login cannot trade: an investor password) and `MarginMode` (`netting`, `hedging` or `exchange`) are `nil` until they are known, as on an account that is not connected. `LastHotAt` is when the account last became connected. `ServerTimeOffsetSeconds` is the broker's server offset from UTC in seconds on MT4 and MT5 accounts; `nil` until it is known, `0` for a UTC server.
 
 **Read-only keys.** A read-only or investor-only key cannot trade, but it may call `Accounts.Remove`, `Sessions.End` and the always-hot setting (`PATCH /v1/accounts/:id/always-hot`) for any account it can see: a shared key for the shared accounts, an isolated key for the accounts it owns.
 
@@ -377,6 +380,8 @@ if _, err := client.Positions.Close(ctx, accountID, order.Ticket, tickerall.Clos
 	return err
 }
 ```
+
+A pending order can be accepted before the broker has named its ticket (on a `WEB` account). `Ticket` is then `0`: the order is placed, so do not place it again; find it with `Orders.ListPending`.
 
 One-cancels-other pairs, and positions that close at a set time:
 
@@ -564,7 +569,7 @@ A trade call can answer 503 `EDGE_UNREACHABLE` with a `Retry-After` header while
 
 **409 `TRADE_UNCONFIRMED`: the outcome is unknown.** The order, close, modify or cancel was sent to the broker but its answer did not arrive, so it may have executed. Do not send it again, as it can execute a second time under the same key: look for it as shown below. It is an `ErrTradeUnconfirmed` (`OutcomeUnknown()` is `true`, `Transient()` is `false`) and the SDK never retries it, with or without `WithQueueIfReconnecting`; batch results (`Positions.CloseAll`, `Orders.CancelAll`, the `Bulk` writes) can carry the code `TRADE_UNCONFIRMED` and the outcome `unknown` on an item, which means the same for that one item.
 
-**`Outcome` on a trade error.** A failed trade request says what is known in `Outcome` (also on a failed batch item): `not_sent` means nothing was sent to the broker, so the same request can be made again; `unknown` means it may have executed, so do not send it again: it was sent and the answer did not arrive, the error answer was cut off on its way to you, or a proxy on the way answered in its place (a 5xx without an error of the API in it). It is empty when the broker itself refused the request, such as `NO_MONEY` or `MARKET_CLOSED`: nothing executed, and the code says why.
+**`Outcome` on a trade error.** A failed trade request says what is known in `Outcome` (also on a failed batch item): `not_sent` means nothing was sent to the broker, so the same request can be made again; `unknown` means it may have executed, so do not send it again: it was sent and the answer did not arrive, the request was accepted but the answer cannot be read, the error answer was cut off on its way to you, or a proxy on the way answered in its place (a 5xx without an error of the API in it). It is empty when the broker itself refused the request, such as `NO_MONEY` or `MARKET_CLOSED`: nothing executed, and the code says why.
 
 **A network error, a timeout or a bare 5xx says nothing about the trade.** After `NETWORK_ERROR` and `REQUEST_TIMEOUT`, `Transient()` is `true`, but the request may have reached the broker and only its answer got lost. A bare 5xx has no error of the API in it: `HTTP_502`, or `PARSE_ERROR` with status 502. It comes from a proxy on the way that lost the API, perhaps while the trade ran. `OutcomeUnknown()` is then `true`, except after a 502 or 503 through the base URL, which is `Transient()`. The same goes for a call whose context ended. Do **not** send the trade again: when the connection drops before the answer, the same request can execute a second time, under the same key too. Look at the positions, the pending orders and the history instead. A trade that is there was placed. One that is not there is **not known**: the order may still be on its way to the broker, an offline account shows nothing, and the history may still be loading. Look again later, and then decide.
 
@@ -632,7 +637,7 @@ func wasPlaced(ctx context.Context, client *tickerall.Client, accountID, signal 
 }
 ```
 
-The answer to a call that returns data can also be empty (`PARSE_ERROR`): the request was accepted, so look for the trade in the same way and do not send it again.
+The answer to a trade that was accepted can also be empty or unreadable: `PARSE_ERROR` with a 2xx `Status` and `OutcomeUnknown()` `true`. Look for the trade in the same way and do not send it again; the SDK does not either.
 
 ## Resilience
 
@@ -650,7 +655,7 @@ case errors.Is(err, tickerall.ErrServiceUnavailable):
 	// do not order again (see "Idempotency").
 	log.Println(err)
 default:
-	return err
+	return err // refused, or not known either: "Errors" tells them apart
 }
 ```
 
@@ -665,7 +670,7 @@ if err != nil {
 }
 ```
 
-A queued call does not survive every lost answer. One that was sent over direct routing and then timed out, lost its connection or got a bare 5xx may have executed, and a replay could execute it again, so it fails with that `REQUEST_TIMEOUT`, `NETWORK_ERROR` or 5xx: look for the trade (see "Idempotency") and do not send it again. A connection that could not be made at all is replayed. So is a call that lost its answer on the base URL, except to a bare 5xx other than 502 and 503: the API knows the key of an attempt that succeeded, but not of one that was cut off while the trade was still running (a restart, or your call timed out) or that never got the broker's answer, so in rare cases a replay executes the trade again. The replays then stay on the base URL. And once any attempt lost its answer, a call that gives up fails with that error, whatever a later attempt was told.
+A queued call does not survive every lost answer. One that was sent over direct routing and then timed out, lost its connection or got a bare 5xx may have executed, and a replay could execute it again, so it fails with that `REQUEST_TIMEOUT`, `NETWORK_ERROR` or 5xx: look for the trade (see "Idempotency") and do not send it again. A direct connection that could not be made at all sent nothing, so the call goes to the base URL at once. A call that lost its answer there is replayed, except to a bare 5xx other than 502 and 503: the API knows the key of an attempt that succeeded, but not of one that was cut off while the trade was still running (a restart, or your call timed out) or that never got the broker's answer, so in rare cases a replay executes the trade again. The replays then stay on the base URL. And once any attempt lost its answer, a call that gives up fails with that error, whatever a later attempt was told.
 
 Queued calls replay in the order they were made. A call blocks until it is done, so calls you make from several goroutines take the order in which these get to run. Ending a call's context takes it out of the queue. Avoid this for market orders: a delayed fill at a moved price is usually worse than a fast failure.
 
@@ -697,7 +702,8 @@ client.Sessions.StopKeepAlive(session.AccountID) // no more re-arms; Sessions.En
 - Observe re-arms with a hook: `tickerall.WithOnRearm(func(accountID string) { log.Println("re-armed", accountID) })`. It must not block: it runs inside the call that found the account cold, or while the stream reconnects. Do not make a call with `WithQueueIfReconnecting` in it: that one waits behind a queued call that waits for the hook. A panic in it is recovered and dropped, so that a broken log line cannot break the trade that waits for it.
 - Proactively recover after a known outage: `Sessions.RearmPending` re-arms every kept account that TickerAll reports cold (or inspect `Sessions.PendingRearm` yourself).
 - **No re-arm after a rejected password.** When a call fails with `BROKER_ACCOUNT_NOT_HOT` and `CredentialRejected()` is `true`, the broker has refused the account's remembered password. The SDK does not reconnect and does not retry: the call returns that error at once, and the stream's automatic re-arm skips the account. Call `Sessions.KeepAlive` again with the current password (or `Sessions.Rearm` to retry the cached one yourself).
-- Credentials the SDK caches live in your process's RAM only, one login per account (a new one replaces the old), until `Sessions.End` or `client.Close()`; closing a client also drops those of the seats made from it. `StopKeepAlive` ends the re-arms only: the login stays in memory for direct routing, which sends it to renew its grant. Unless you opted in to remembered credentials, TickerAll does not store broker passwords, so after a TickerAll restart a kept session is recovered by *your* SDK re-supplying them (automatically).
+- A kept session is re-armed with the login that worked last: a password or token that `Sessions.Start`, `Accounts.Reconnect` or `Sessions.Reconnect` connected it with replaces the one before.
+- Credentials the SDK caches live in your process's RAM only, one login per account (a new one replaces the old), until `Sessions.End`, `Accounts.Remove`, `Accounts.Disconnect` or `client.Close()`; closing a client also drops those of the seats made from it. `StopKeepAlive` ends the re-arms only: the login stays in memory for direct routing, which sends it to renew its short-lived token. Unless you opted in to remembered credentials, TickerAll does not store broker passwords, so after a TickerAll restart a kept session is recovered by *your* SDK re-supplying them (automatically).
 
 ## Live stream
 
@@ -753,7 +759,7 @@ tick, err := stream.WaitForTick(ctx, "EURUSDm", tickerall.WaitForTickParams{Acco
 return tick.Bid, err
 ```
 
-Both return the last tick **seen**, however old: it stays after an outage and after you unsubscribe. Before you trade on a tick, check `stream.IsConnected()`, its `Timestamp` and its `Stale` flag: `true` marks a last-known quote instead of a live tick, such as a closed market's last price, which is also what the first tick can be.
+`LatestTick` returns the last tick **seen**, however old, of any account: it stays through an outage, until you unsubscribe. `WaitForTick` returns only a tick of the current connection and, when you name an account, of that account. Before you trade on a tick, check `stream.IsConnected()`, its `Timestamp` and its `Stale` flag: `true` marks a last-known quote instead of a live tick, such as a closed market's last price, which is also what the first tick can be.
 
 Position lifecycle only: opens, full or partial closes and SL/TP changes, never the per-second profit updates of `SubscribePositions`:
 
@@ -790,8 +796,9 @@ if !stream.IsConnected() {
 
 The stream:
 
-- Reconnects on disconnect with exponential backoff (1s, 2s, 4s, 8s, 16s, max 30s, with jitter), silently, so an idle app never breaks on a backend blip.
-- Re-sends all known subscriptions on reconnect.
+- Reconnects on disconnect with exponential backoff (1s, 2s, 4s, 8s, 16s, max 30s, with jitter), silently, so an idle app never breaks on a backend blip. It starts again at 1s once something was received.
+- Re-sends all known subscriptions on reconnect. Those of a kept account follow as soon as its own re-arm has ended, so a slow login holds up no other account.
+- Moves by itself when you subscribe to an account that its direct endpoint does not serve: a `*StreamCloseEvent` (code 1000), a `*StreamReconnectEvent` (attempt 1) and a `*StreamOpenEvent`, without a pause. As in any outage, what is sent in between is missed.
 - Sends a heartbeat every 25 seconds; force-reconnects when nothing at all arrives for 10 seconds after it.
 - Reports trouble as a `*StreamErrorEvent` and goes on. Do not ignore these: after `Subscribe rejected: …` nothing arrives for that subscription, though the stream is open. It is asked for again after the next reconnect, or when you subscribe again (once the account is connected, for example). `STREAM_DROPPED: …` says that an account's subscriptions have ended: subscribe to it again.
 - Does not buffer ticks missed while disconnected (mirrors the server contract: discard stale state if you reconnect).
@@ -855,23 +862,23 @@ An answer of the API that is an error, and a request that got no answer, is a `*
 _, err := client.Orders.Place(ctx, accountID, order)
 var apiErr *tickerall.APIError
 switch {
-case errors.Is(err, tickerall.ErrServiceUnavailable):
-	// TickerAll was momentarily unreachable (network blip, deploy, restart). Unless apiErr.Outcome is
-	// not_sent, the order may have been placed: look for it, do not order again. See "Idempotency".
-case errors.Is(err, tickerall.ErrTradeUnconfirmed):
-	// Sent, outcome unknown: look for it, do not order again.
+case errors.As(err, &apiErr) && apiErr.Outcome == tickerall.TradeOutcomeNotSent:
+	// Nothing reached the broker: the same request can be made again.
+case errors.Is(err, tickerall.ErrServiceUnavailable), apiErr != nil && (apiErr.OutcomeUnknown() || apiErr.Status >= 500),
+	errors.Is(err, context.Canceled), errors.Is(err, context.DeadlineExceeded), errors.Is(err, tickerall.ErrClosed):
+	// A timeout, a lost connection, an answer that does not say what happened, or a call that was stopped on its
+	// way. The order may have been placed: look for it, do not order again. See "Idempotency".
 case errors.Is(err, tickerall.ErrBroker):
 	// The broker rejected the order, the broker is offline, etc.
-case errors.As(err, &apiErr) && apiErr.Code == "FREE_TIER_LIVE_REJECTED":
+case apiErr != nil && apiErr.Code == "FREE_TIER_LIVE_REJECTED":
 	// Live accounts aren't enabled on this plan: upgrade to trade live.
 case errors.Is(err, tickerall.ErrValidation):
 	fmt.Printf("bad input: %s\n", apiErr.Details)
-case errors.As(err, &apiErr):
-	// Any other answer. When apiErr.OutcomeUnknown() is true, look for the order here too.
+case apiErr != nil:
+	// Any other refusal by the API.
 	fmt.Println(apiErr.Status, apiErr.Code, apiErr.Message, apiErr.RequestID)
 case err != nil:
-	// No answer of the API: the SDK refused an argument and sent nothing, or the context ended or the
-	// client was closed on the way (the order may have arrived).
+	// The SDK refused an argument and sent nothing.
 	return err
 }
 ```
@@ -882,7 +889,7 @@ Every `*APIError` also carries:
 
 - `Details`: the server's structured details as raw JSON: the same values, encoded anew.
 - `Reason`: the reason in the details when the server sent one, else `""`.
-- `Outcome`: on a failed trade request, `not_sent` or `unknown` (see above); `""` on a broker refusal, a network error, a timeout, a bare 502 or 503 of the base URL, and every non-trade error.
+- `Outcome`: on a failed trade request, `not_sent` or `unknown` (see above); `""` on a broker refusal, a network error, a timeout, a bare 502 or 503 of the base URL, and errors of a read.
 - `CredentialRejected()` / `CredentialRejectedAt`: `true` and the time (ISO-8601 UTC) when the broker refused the account's remembered password. Sent on 409 `BROKER_ACCOUNT_NOT_HOT` from account data calls, and on 401 `BROKER_AUTH_FAILED` from a connect that carried no password. Retrying cannot help; connect once with the current password. A 422 `BROKER_ACCOUNT_INVALID` (the broker refused the account itself) never sets it.
 - `RetryAfterSeconds`: the response's `Retry-After`, or `nil`. It comes with retryable answers such as 503 `EDGE_UNREACHABLE` (the broker connection is being re-established). Reads are never retried by the SDK: wait that long and call again. A call made with `WithQueueIfReconnecting` waits at least that long between replays, unless its queue time (`WithQueueMax`) ends sooner: the last replay then goes out at that end. It is also set on a connect that fails with 401 `BROKER_AUTH_FAILED` and the reason `ACCOUNT_NOT_READY` (the broker accepted the login, the account was not ready in time, the password was not rejected): connect again after that many seconds.
 
@@ -907,8 +914,8 @@ if apiErr, ok := errors.AsType[*tickerall.APIError](err); ok && apiErr.Credentia
 | none of these | any other | an `*APIError`: check `Code`. The SDK's own codes are constants: `CodeRequestTimeout`, `CodeNetworkError`, `CodeQueueTimeout`, `CodeNoKeptCredentials`, `CodeParseError` |
 | `*ArgumentError` | none | the SDK refused the arguments; nothing was sent |
 | `*StreamError` | `STREAM_CONNECT_FAILED`, `STREAM_TIMEOUT`, `STREAM_CLOSED` | the live stream |
-| `ErrClosed` | none | the client was closed |
-| `context.Canceled`, `context.DeadlineExceeded` | none | the context of the call ended |
+| `ErrClosed` | none | the client was closed; a trade that was on its way may have been placed |
+| `context.Canceled`, `context.DeadlineExceeded` | none | the context of the call ended; a trade that was on its way may have been placed |
 
 Secrets (API key, passwords, tokens, webhook secrets) never appear in the text of errors, nor when you print or log params, answers, clients or streams.
 
@@ -928,9 +935,9 @@ if errors.Is(err, context.DeadlineExceeded) {
 }
 ```
 
-The two work beside each other: whichever ends first ends the call. The timeout covers an attempt as a whole: finding the direct endpoint (at most half of it, then the base URL is used), the request, the redirects of a read and the whole answer. When a kept session went cold, its re-arm and the one retry share the same timeout; if it runs out before the retry, or if it stays unknown whether that login worked, you get the original 409 `BROKER_ACCOUNT_NOT_HOT`, and nothing was traded. `Stream.Connect` has one deadline too.
+The two work beside each other: whichever ends first ends the call. The timeout covers an attempt as a whole: finding the direct endpoint (at most half of what is left, of the context's deadline too, then the base URL is used), the request, the redirects of a read and the whole answer. When a kept session went cold, its re-arm and the one retry share the same timeout; if it runs out before the retry, or if it stays unknown whether that login worked, you get the original 409 `BROKER_ACCOUNT_NOT_HOT`, and nothing was traded. `Stream.Connect` has one deadline too: a direct endpoint that has not opened after half of it is left for the base URL.
 
-Ending a context is safe for the other calls of the client, a queued one included, and a call that was cancelled is not retried. A trade that was already sent may still execute.
+Ending a context is safe for the other calls of the client, a queued one included, and a call that was cancelled is not retried. A trade that was already sent may still execute: the error then says that the request may have reached the API. With `context.WithCancelCause`, `errors.Is` finds your cause in the error too.
 
 ## Types
 

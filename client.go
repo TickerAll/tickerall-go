@@ -12,7 +12,7 @@ import (
 )
 
 // Version is the version of this SDK, as its User-Agent says it.
-const Version = "0.19.0"
+const Version = "0.19.1"
 
 const (
 	defaultBaseURL = "https://api.tickerall.com"
@@ -87,9 +87,13 @@ func newClient(apiKey string, settings config, connections *transport, parent *l
 	if err := checkURL("base", c.baseURL, "http", "https"); err != nil {
 		return nil, err
 	}
+	if strings.ContainsAny(c.baseURL, "?#") {
+		return nil, argumentErrorf("the base URL must not carry a query or a fragment")
+	}
 	c.streamURL = settings.streamURL
 	if c.streamURL == "" {
-		c.streamURL = strings.Replace(c.baseURL, "http", "ws", 1) + "/v1/stream"
+		scheme, rest, _ := strings.Cut(c.baseURL, "://")
+		c.streamURL = "ws" + strings.TrimPrefix(strings.ToLower(scheme), "http") + "://" + rest + "/v1/stream"
 	}
 	if err := checkURL("stream", c.streamURL, "ws", "wss", "http", "https"); err != nil {
 		return nil, err
@@ -189,10 +193,11 @@ func (c *Client) Close() error {
 //
 // The seat client starts with no kept sessions and an empty queue of its own. It shares the connections of this
 // one, and closing this one closes it too. It fails only when the id is not usable: empty, blank, a dot segment or
-// not a header value.
+// not printable ASCII, which a header cannot carry safely.
 func (c *Client) AsSeat(externalID string) (*Client, error) {
 	// A blank id names no seat.
-	if !usableID(strings.TrimSpace(externalID)) {
+	unprintable := func(r rune) bool { return r < ' ' || r > '~' }
+	if !usableID(strings.TrimSpace(externalID)) || strings.ContainsFunc(externalID, unprintable) {
 		return nil, argumentErrorf("%q is not a seat id", externalID)
 	}
 	settings := c.core.config

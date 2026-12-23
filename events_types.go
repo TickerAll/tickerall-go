@@ -243,15 +243,17 @@ type OrderEvent struct {
 
 // StreamCloseEvent tells that the connection closed. A stream you did not close reconnects by itself.
 type StreamCloseEvent struct {
-	// The WebSocket close code; 1006 = the connection was lost.
+	// The WebSocket close code; 1006 = the connection was lost. 1000 without a Reason also comes when the stream moves to
+	// another address on its own, at once: the one it was connected to does not serve an account you subscribed to.
 	Code int `json:"code"`
 	// The reason the server gave, if any.
 	Reason string `json:"reason"`
 }
 
-// StreamReconnectEvent tells that the stream is about to try to reconnect.
+// StreamReconnectEvent tells that the stream is about to try to reconnect, after an outage or, with Attempt 1, to move to
+// another address (see [StreamCloseEvent]). A [StreamOpenEvent] follows once it is back.
 type StreamReconnectEvent struct {
-	// The attempt, from 1.
+	// The attempt, from 1. It starts again at 1 once something was received on a connection.
 	Attempt int `json:"attempt"`
 }
 
@@ -285,6 +287,6 @@ type SystemEvent struct {
 	CreatedAt string `json:"createdAt"`
 	// ISO-8601: when the event stops being relevant.
 	ExpiresAt *string `json:"expiresAt"`
-	// Arbitrary extra key/values.
+	// Arbitrary extra key/values, as encoding/json reads them. A number too large for a float64 is a json.Number.
 	Data map[string]any `json:"data,omitzero"`
 }

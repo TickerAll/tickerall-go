@@ -200,12 +200,14 @@ func asInt(value any) (int64, bool) {
 	return int64(number), true
 }
 
-// plain turns the numbers of a free-form value into float64, as encoding/json does.
+// plain turns the numbers of a free-form value into float64, as encoding/json does. One too large for that stays a
+// json.Number: as an infinity it could not be written as JSON again.
 func plain(value any) any {
 	switch value := value.(type) {
 	case json.Number:
-		number, _ := value.Float64()
-		return number
+		if number, err := value.Float64(); err == nil {
+			return number
+		}
 	case []any:
 		for i, item := range value {
 			value[i] = plain(item)

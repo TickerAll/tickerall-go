@@ -11,13 +11,20 @@ import (
 // The classes of an [APIError]. Tell them apart with [errors.Is]:
 //
 //	placed, err := client.Orders.Place(ctx, accountID, order)
+//	var apiErr *tickerall.APIError
 //	switch {
+//	case errors.As(err, &apiErr) && apiErr.Outcome == tickerall.TradeOutcomeNotSent:
+//		// nothing reached the broker: the same request can be made again
+//	case errors.Is(err, tickerall.ErrServiceUnavailable),
+//		apiErr != nil && (apiErr.OutcomeUnknown() || apiErr.Status >= 500),
+//		errors.Is(err, context.Canceled), errors.Is(err, context.DeadlineExceeded),
+//		errors.Is(err, tickerall.ErrClosed):
+//		// a timeout, a lost connection, an answer that does not say what happened, or stopped on its way:
+//		// it may have run all the same, so look for it, and do not order again
 //	case errors.Is(err, tickerall.ErrBroker):
 //		// the broker, or the state of the broker connection, refused it
-//	case errors.Is(err, tickerall.ErrServiceUnavailable):
-//		// it may have run all the same: look for it, do not order again
 //	case err != nil:
-//		// anything else: refused, never sent, or an answer that was not readable
+//		// anything else: refused by the API, or by the SDK and never sent
 //	}
 //
 // An APIError of no class is an API answer that fits no other (409, 429, 500, …) or a client-side failure,
@@ -80,8 +87,8 @@ const (
 	CodeQueueTimeout = "QUEUE_TIMEOUT"
 	// CodeNoKeptCredentials means that [SessionsService.Rearm] was asked for an account that is not kept.
 	CodeNoKeptCredentials = "NO_KEPT_CREDENTIALS"
-	// CodeParseError means that an answer was not readable. With a 2xx status the request was accepted: look
-	// for the trade, and do not send it again.
+	// CodeParseError means that an answer was not readable. With a 2xx status the request was accepted. For one that
+	// changes something the Outcome is then unknown: look for the trade, and do not send it again.
 	CodeParseError = "PARSE_ERROR"
 )
 
@@ -121,9 +128,9 @@ type APIError struct {
 	RetryAfterSeconds *int64
 	// What is known of a failed trade request: not_sent (the server says that nothing reached the broker, so the
 	// same request can be made again) or unknown (it may have executed: sent without an answer from the broker,
-	// or the error answer to a write was cut off, or a proxy on the way gave it: a 5xx without an error of the API in
-	// it). "" when nothing is said: a broker's own refusal, a lost connection, a timeout, a proxy's 502 or 503 on the
-	// base URL, or any error that is not about a trade.
+	// or accepted with an answer that cannot be read, or the error answer to a write was cut off, or a proxy on the way
+	// gave it: a 5xx without an error of the API in it). "" when nothing is said: a broker's own refusal, a lost
+	// connection, a timeout, a proxy's 502 or 503 on the base URL, or any error that is not about a trade.
 	Outcome TradeOutcome
 
 	cause error
@@ -287,6 +294,9 @@ func stopped(ctx context.Context, sent bool) error {
 	}
 	if errors.Is(context.Cause(ctx), ErrClosed) {
 		return fmt.Errorf("%w%s", ErrClosed, note)
+	}
+	if cause := context.Cause(ctx); cause != nil && !errors.Is(ctx.Err(), cause) {
+		return fmt.Errorf("tickerall: the call was stopped by its context: %w: %w%s", ctx.Err(), cause, note)
 	}
 	return fmt.Errorf("tickerall: the call was stopped by its context: %w%s", ctx.Err(), note)
 }

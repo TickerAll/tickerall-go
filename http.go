@@ -48,8 +48,15 @@ func after(timeout time.Duration) deadline {
 
 func (d deadline) passed() bool { return !time.Now().Before(d.at) }
 
-// lookup is when the routing lookup has to be over: it takes at most half of what is left.
-func (d deadline) lookup() time.Time { return time.Now().Add(time.Until(d.at) / 2) }
+// half is when a detour, such as the routing lookup, has to be over: it takes at most half of what is left until this
+// deadline or the caller's own, whichever comes first.
+func (d deadline) half(ctx context.Context) time.Time {
+	end := d.at
+	if own, ok := ctx.Deadline(); ok && own.Before(end) {
+		end = own
+	}
+	return time.Now().Add(time.Until(end) / 2)
+}
 
 func (d deadline) err() *APIError {
 	return &APIError{Code: CodeRequestTimeout, Message: "Request timed out after " + millis(d.timeout)}
@@ -61,6 +68,8 @@ func millis(d time.Duration) string { return strconv.FormatInt(d.Milliseconds(),
 type failure struct {
 	err  error
 	lost lost
+	// It is certain that no connection was made.
+	unreached bool
 }
 
 type lost uint8
@@ -80,8 +89,10 @@ type answer struct {
 	requestID  string
 	retryAfter *int64
 	body       []byte
-	// An error answer to a write whose body was cut off: what it said is not known.
-	cut bool
+	// The answer to a write.
+	write bool
+	// An error answer whose body was cut off: what it said is not known.
+	broken bool
 	// An error answer to a write that a proxy gave in place of the API, which may have run it: see judge.
 	foreign bool
 	// The same, but it can be replayed.
@@ -92,15 +103,24 @@ type answer struct {
 
 func (a *answer) ok() bool { return a.status >= 200 && a.status < 300 }
 
-// judge looks at who gave the answer to a write. An error of the API is a JSON object with a text error. Any other 5xx
-// is of a proxy, whose own may be JSON too: it could not reach the server, or lost it while the request ran.
-func (a *answer) judge(kind lost) {
-	if a.status < 500 || a.cut {
-		return
+// cut: it may have said that a trade was sent without an answer.
+func (a *answer) cut() bool { return a.write && a.broken }
+
+// theirs tells whether a 5xx is of a proxy on the way: an error of the API is a JSON object with a text error. A proxy,
+// whose own may be JSON too, could not reach the server, or lost it while the request ran.
+func (a *answer) theirs() bool {
+	if a.status < 500 || a.broken {
+		return false
 	}
 	body, _ := parseJSON(a.body)
 	fields, _ := body.(map[string]any)
-	if _, own := fields["error"].(string); own {
+	_, own := fields["error"].(string)
+	return !own
+}
+
+// judge looks at who gave the answer to a write.
+func (a *answer) judge(kind lost) {
+	if !a.theirs() {
 		return
 	}
 	if kind == lostOnBase && (a.status == http.StatusBadGateway || a.status == http.StatusServiceUnavailable) {
@@ -148,8 +168,8 @@ func (a *answer) err() *APIError {
 	} else {
 		err.readBody(a.body)
 	}
-	if a.cut {
-		// It may have said that a trade was sent without an answer, which a replay could double.
+	if a.cut() {
+		// A replay could double the trade.
 		err.Outcome = TradeOutcomeUnknown
 		err.Message += ": the answer was cut off, so the outcome is unknown"
 	}
@@ -162,24 +182,31 @@ func (a *answer) err() *APIError {
 // result reads a success body. Nothing at all is not a result.
 func result[T any](a *answer) (*T, error) {
 	// The body itself may hold a secret: say what is wrong, not what it says.
-	unusable := func(message string) error {
-		return &APIError{Status: a.status, Code: CodeParseError, Message: message, RequestID: a.requestID}
+	unusable := func(what string) error {
+		err := &APIError{
+			Status: a.status, Code: CodeParseError, RequestID: a.requestID,
+			Message: "The server answered " + strconv.Itoa(a.status) + " with " + what + ".",
+		}
+		if a.write {
+			err.Outcome = TradeOutcomeUnknown
+			err.Message = "The request was accepted, but the server answered with " + what +
+				": check the account before you retry."
+		}
+		return err
 	}
-	const nothing = "The request was accepted, but the answer has no result: check the account before you retry."
 	if a.status == http.StatusNoContent || len(bytes.TrimSpace(a.body)) == 0 {
-		return nil, unusable(nothing)
+		return nil, unusable("no result")
 	}
 	value, err := parseJSON(a.body)
-	wrong := "The server answered " + strconv.Itoa(a.status) + " with a body that is not "
 	if err != nil {
-		return nil, unusable(wrong + "JSON.")
+		return nil, unusable("a body that is not JSON")
 	}
 	if value == nil {
-		return nil, unusable(nothing)
+		return nil, unusable("no result")
 	}
 	body := new(T)
 	if !read(reflect.ValueOf(body).Elem(), value) {
-		return nil, unusable(wrong + "of the expected shape.")
+		return nil, unusable("a body that is not of the expected shape")
 	}
 	return body, nil
 }
@@ -258,7 +285,7 @@ func (t *transport) exchange(
 ) (*answer, *failure) {
 	address, err := url.Parse(base + req.path + req.query)
 	if err != nil {
-		return nil, &failure{err: argumentErrorf("the request address is not usable")}
+		return nil, &failure{err: argumentErrorf("the request address is not usable"), unreached: true}
 	}
 	for followed := 0; ; followed++ {
 		a, f := t.send(ctx, address, req, header, until, kind)
@@ -349,7 +376,7 @@ func (t *transport) send(
 	sent, err := http.NewRequestWithContext(
 		httptrace.WithClientTrace(attempt, trace.hooks()), req.method, address.String(), nil)
 	if err != nil {
-		return nil, &failure{err: argumentErrorf("the request address is not usable")}
+		return nil, &failure{err: argumentErrorf("the request address is not usable"), unreached: true}
 	}
 	sent.Header = header.Clone()
 	if host := header.Get("Host"); host != "" {
@@ -371,8 +398,8 @@ func (t *transport) send(
 	}
 
 	fail := func(err error) *failure {
-		f := &failure{}
-		if write && !trace.neverSent() {
+		f := &failure{unreached: trace.neverSent()}
+		if write && !f.unreached {
 			f.lost = kind
 		}
 		switch {
@@ -389,10 +416,15 @@ func (t *transport) send(
 	}
 	response, err := t.client.Do(sent)
 	if err != nil {
+		if t.own != nil && errors.Is(context.Cause(ctx), ErrClosed) {
+			// A connection that was being made is kept for later, also when Close has just dropped the idle ones.
+			t.own.CloseIdleConnections()
+		}
 		return nil, fail(err)
 	}
 	defer response.Body.Close()
 	a := &answer{
+		write:      write,
 		status:     response.StatusCode,
 		requestID:  strings.ToValidUTF8(response.Header.Get("X-Request-Id"), "\uFFFD"),
 		retryAfter: retryAfter(response.Header.Get("Retry-After")),
@@ -414,7 +446,7 @@ func (t *transport) send(
 	var apiErr *APIError
 	if !a.ok() && ctx.Err() == nil && errors.As(f.err, &apiErr) && (write || apiErr.Code == CodeNetworkError) {
 		// The status says enough without its body, except whether a write may have executed.
-		a.body, a.cut = nil, write
+		a.body, a.broken = nil, true
 		return a, nil
 	}
 	return nil, f

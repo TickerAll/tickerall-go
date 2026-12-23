@@ -32,6 +32,18 @@ func (l *login) key() string {
 	return strings.Join(parts, "::")
 }
 
+// with returns the login with the credential that was just accepted for its account; without one, the remembered
+// password worked, and the login stands.
+func (l *login) with(password, sessionToken Secret) *login {
+	accepted := *l
+	if !password.IsZero() {
+		accepted.Password, accepted.SessionToken = password, Secret{}
+	} else if !sessionToken.IsZero() {
+		accepted.Password, accepted.SessionToken = Secret{}, sessionToken
+	}
+	return &accepted
+}
+
 // SessionStart is what [SessionsService.Start] and [SessionsService.KeepAlive] connect with: a
 // [SessionStartParams] or a [TokenSessionStartParams].
 type SessionStart interface {
@@ -117,6 +129,11 @@ func (c *core) keptLogin(accountID string) *login {
 	return c.kept.logins[accountID]
 }
 
+// holdsLogin tells whether a login of this account is held, for a re-arm or for direct routing.
+func (c *core) holdsLogin(accountID string) bool {
+	return c.keptLogin(accountID) != nil || c.direct.holds(accountID)
+}
+
 func (c *core) keep(accountID string, kept *login) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -125,6 +142,30 @@ func (c *core) keep(accountID string, kept *login) {
 	}
 	c.kept.logins[accountID] = kept
 	delete(c.kept.held, accountID)
+}
+
+// accepted: the server took a reconnect with this credential, so direct routing and a kept session go on with it.
+func (c *core) accepted(accountID string, password, sessionToken Secret) {
+	c.direct.connectAccepted(accountID, password, sessionToken)
+	c.acceptedKept(accountID, password, sessionToken)
+}
+
+func (c *core) acceptedKept(accountID string, password, sessionToken Secret) {
+	if password.IsZero() && sessionToken.IsZero() {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if kept := c.kept.logins[accountID]; kept != nil && c.mayHold() {
+		c.kept.logins[accountID] = kept.with(password, sessionToken)
+		delete(c.kept.held, accountID)
+	}
+}
+
+// forgetLogin drops what is held for an account that ended.
+func (c *core) forgetLogin(accountID string) {
+	c.forgetKept(accountID)
+	c.direct.forget(accountID)
 }
 
 func (c *core) forgetKept(accountID string) {
